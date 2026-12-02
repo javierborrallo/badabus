@@ -7,15 +7,20 @@ from badabus import bus_data_api as api
 from badabus.ranking import distancia_km
 
 
-def collect(fetcher: Callable[..., bytes] = api.fetch) -> tuple[list[dict], dict, dict, dict]:
+def collect(
+    fetcher: Callable[..., bytes] = api.fetch, lineas: list[dict] | None = None
+) -> tuple[list[dict], dict, dict, dict]:
     """Downloads lines, stops and shapes. Returns (paradas, meta, red, shapes).
+
+    It downloads the lines when lineas is None.
 
     - paradas: deduplicated by stop_code, with the lines that serve each one.
     - meta: {lin: {color, nombre}}.
     - red: {lin: [stop_code in route order]}.
     - shapes: {lin: {direction: [[lat, lon], ...]}}.
     """
-    lineas = api.fetch_json("lineas", fetcher=fetcher)
+    if lineas is None:
+        lineas = api.fetch_json("lineas", fetcher=fetcher)
     by_code: dict[str, dict] = {}
     red: dict[str, list[str]] = {}
     for linea in lineas:
@@ -116,14 +121,17 @@ def recorrido_con_repeticiones(orden_api: list[str], planos: list[dict]) -> list
     return recorrido
 
 
-def recolectar_dias(fetcher: Callable[..., bytes] = api.fetch) -> dict[str, list[str]]:
+def recolectar_dias(
+    fetcher: Callable[..., bytes] = api.fetch, lineas: list[dict] | None = None
+) -> dict[str, list[str]]:
     """Which lines run on each day type, from the connections endpoint.
 
     Returns {"LV": [lin, ...], "SAB": [...], "DOM": [...]}. A line that does not run on
     a day brings that day as an empty list instead of a dict, and that is why it stays
-    out of that day.
+    out of that day. It downloads the lines when lineas is None.
     """
-    lineas = api.fetch_json("lineas", fetcher=fetcher)
+    if lineas is None:
+        lineas = api.fetch_json("lineas", fetcher=fetcher)
     por_dia: dict[str, list[str]] = {}
     for linea in lineas:
         try:
@@ -141,6 +149,17 @@ def recolectar_dias(fetcher: Callable[..., bytes] = api.fetch) -> dict[str, list
     return {tipo: sorted(lins, key=natural_key) for tipo, lins in por_dia.items()}
 
 
+def config_publica(lineas: list[dict]) -> dict:
+    """Configuration for the browser: the API base URL and the line id for the day type query.
+
+    dia_linea_id is the id of the first line, or None when there are no lines.
+    """
+    return {
+        "api_base": api.BUS_API_BASE,
+        "dia_linea_id": lineas[0]["id"] if lineas else None,
+    }
+
+
 def save_json(obj: list | dict, path: str) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -149,13 +168,15 @@ def save_json(obj: list | dict, path: str) -> None:
 
 def main() -> None:
     data_dir = Path(__file__).resolve().parent.parent / "data"
-    stops, meta, red, shapes = collect()
+    lineas = api.fetch_json("lineas")
+    stops, meta, red, shapes = collect(lineas=lineas)
     save_json(stops, str(data_dir / "paradas.json"))
     save_json(meta, str(data_dir / "lineas.json"))
     save_json(red, str(data_dir / "red.json"))
     save_json(shapes, str(data_dir / "shapes.json"))
-    dias = recolectar_dias()
+    dias = recolectar_dias(lineas=lineas)
     save_json(dias, str(data_dir / "dias.json"))
+    save_json(config_publica(lineas), str(data_dir / "config.json"))
     print(
         f"Saved {len(stops)} stops, {len(meta)} lines, {len(red)} sequences, "
         f"{len(shapes)} shapes and the lines per day type "

@@ -18,7 +18,15 @@ PORT = 8000
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 WEB_DIR = BASE_DIR / "web"
-DATA_FILES = {"paradas.json", "lineas.json", "red.json", "shapes.json", "dias.json"}
+DATA_FILES = {
+    "paradas.json",
+    "lineas.json",
+    "red.json",
+    "shapes.json",
+    "dias.json",
+    "config.json",
+    "frecuencias.json",
+}
 ENV_FILE = BASE_DIR / ".env"
 CONSULTAS_A_LA_VEZ = 8
 # Per-request live stop query budgets for /api/plan (pass 1 and total).
@@ -40,6 +48,13 @@ WEB_FILES = {
     "icon.svg",
     "icon-192.png",
     "icon-512.png",
+    "motor/planner.js",
+    "motor/frecuencias.js",
+    "motor/ranking.js",
+    "motor/api.js",
+    "motor/dia.js",
+    "motor/geocoder.js",
+    "motor/worker.js",
 }
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
