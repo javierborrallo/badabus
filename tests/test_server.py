@@ -30,6 +30,11 @@ class TestServer(unittest.TestCase):
         Path(self._tmp.name, "sw.js").write_text("// sw", encoding="utf-8")
         Path(self._tmp.name, "icon.svg").write_text("<svg></svg>", encoding="utf-8")
         Path(self._tmp.name, "icon-192.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        Path(self._tmp.name, "config.json").write_text('{"api_base": "x"}', encoding="utf-8")
+        Path(self._tmp.name, "frecuencias.json").write_text('{"M2": {}}', encoding="utf-8")
+        Path(self._tmp.name, "motor").mkdir()
+        Path(self._tmp.name, "motor", "planner.js").write_text("// planner", encoding="utf-8")
+        Path(self._tmp.name, "motor", "evil.js").write_text("// evil", encoding="utf-8")
         server.DATA_DIR = Path(self._tmp.name)
         server.WEB_DIR = Path(self._tmp.name)
         # Stubbed by default so that no test touches the network or the disk
@@ -558,6 +563,33 @@ class TestServer(unittest.TestCase):
         finally:
             server.dia.tipo_dia_actual = original
         self.assertEqual(status, 502)
+
+    def test_data_config_y_frecuencias_allowed(self):
+        for nombre, clave in (("config.json", "api_base"), ("frecuencias.json", "M2")):
+            status, body = self.get(f"/data/{nombre}")
+            self.assertEqual(status, 200)
+            self.assertIn(clave, json.loads(body))
+
+    def test_serves_motor_module(self):
+        status, body = self.get("/motor/planner.js")
+        self.assertEqual(status, 200)
+        self.assertIn(b"planner", body)
+        self.assertIn("text/javascript", self.cabeceras("/motor/planner.js")["Content-Type"])
+
+    def test_motor_module_not_allowlisted(self):
+        status, _ = self.get("/motor/evil.js")
+        self.assertEqual(status, 404)
+
+    def test_motor_traversal_blocked(self):
+        for ruta in ("/motor/../app.js", "/motor/..%2fapp.js", "/motor/%2e%2e/app.js", "/motor//planner.js"):
+            status, _ = self.get(ruta)
+            self.assertEqual(status, 404, ruta)
+
+    def test_motor_allowlist_only_names_js_modules(self):
+        motor = sorted(n for n in server.WEB_FILES if "/" in n)
+        self.assertTrue(motor)
+        for nombre in motor:
+            self.assertRegex(nombre, r"^motor/[a-z]+\.js$")
 
     def test_data_dias_allowed(self):
         status, body = self.get("/data/dias.json")

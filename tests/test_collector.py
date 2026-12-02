@@ -175,6 +175,35 @@ class TestCollect(unittest.TestCase):
         self.assertEqual(red["M2"], ["1844", "202"])
         self.assertIn("M2", salida.getvalue())
 
+    def test_config_publica_lleva_base_y_primera_linea(self):
+        lineas = [{"id": "002_A", "lin": "2"}, {"id": "TRIP_100007", "lin": "M2"}]
+        self.assertEqual(
+            collector.config_publica(lineas),
+            {"api_base": collector.api.BUS_API_BASE, "dia_linea_id": "002_A"},
+        )
+
+    def test_config_publica_sin_lineas(self):
+        self.assertEqual(
+            collector.config_publica([]),
+            {"api_base": collector.api.BUS_API_BASE, "dia_linea_id": None},
+        )
+
+    def test_collect_y_dias_reutilizan_las_lineas_dadas(self):
+        lineas = json.loads(LINEAS)["data"]
+
+        def sin_lineas(url, timeout=10):
+            if "action=lineas" in url:
+                raise AssertionError("lineas fetched twice")
+            if "action=correspondencias" in url:
+                return b'{"ok":true,"data":{"LV":{}}}'
+            return fake(url, timeout)
+
+        stops, _, _, _ = collector.collect(fetcher=sin_lineas, lineas=lineas)
+        self.assertEqual(len(stops), 2)
+        with contextlib.redirect_stdout(io.StringIO()):
+            dias = collector.recolectar_dias(fetcher=sin_lineas, lineas=lineas)
+        self.assertIn("LV", dias)
+
     def test_save_json_roundtrip(self):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "data", "x.json")

@@ -31,7 +31,7 @@ the browser loads Leaflet from a CDN.
 ## Usage
 
 `badabus/collector.py` downloads lines, stops and line shapes, and writes the network topology
-into `data/` (`paradas.json`, `lineas.json`, `red.json`, `shapes.json`, `dias.json`). To
+into `data/` (`paradas.json`, `lineas.json`, `red.json`, `shapes.json`, `dias.json`, `config.json`). To
 (re)generate that data:
 
 ```bash
