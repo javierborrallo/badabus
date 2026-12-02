@@ -1,0 +1,148 @@
+import json
+import os
+import random
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+from badabus import planner, ranking
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+RUNNER = BASE_DIR / "tests" / "paridad.mjs"
+DATA_DIR = BASE_DIR / "data"
+SEMILLA = 20261202
+CASOS_CON_DATOS = 30
+
+# Synthetic network. Each line covers one case of the planner.
+RED = {
+    "1": ["A", "B", "C", "D", "E"],
+    "2": ["C", "F", "G", "H"],
+    "3": ["H", "I", "J"],
+    "6": ["A", "F"],
+    "7": ["E", "D", "C", "B", "A"],
+    "C1": ["K", "L", "M", "K"],
+    "R": ["P", "Q", "R", "Q", "S"],
+    "4": ["X", "Y"],
+    "5": ["Z", "W"],
+    "10": ["200", "30", "1000", "5"],
+    "11": ["1000", "7", "200"],
+    "a": ["S1", "pa", "qa"],
+    "b": ["pa", "qa", "E1"],
+    "t": ["T", "U"],
+    **{f"h{i}": ["O", f"m{i}", f"n{i}", "T"] for i in range(10)},
+    "h7": ["O", "T"],
+}
+TODAS = sorted(RED)
+INVERSAS = sorted(RED, reverse=True)
+VECINAS = {"Y": [["Z", 0.1]], "Z": [["Y", 0.1]], "C": [["B", 0.2]], "B": [["C", 0.2]]}
+
+CASOS = [
+    ("planificar", ["A", "D", RED, TODAS]),
+    ("planificar", ["A", "H", RED, TODAS]),
+    ("planificar", ["A", "J", RED, TODAS]),
+    ("planificar", ["A", "J", RED, TODAS, 1]),
+    ("planificar", ["A", "H", RED, TODAS, 0]),
+    ("planificar", ["A", "X", RED, TODAS]),
+    ("planificar", ["A", "A", RED, TODAS]),
+    ("planificar", ["L", "K", RED, TODAS]),
+    ("planificar", ["P", "S", RED, TODAS]),
+    ("planificar", ["R", "Q", RED, TODAS]),
+    ("planificar", ["E", "A", RED, TODAS]),
+    ("planificar", ["O", "U", RED, TODAS]),
+    ("planificar", ["S1", "E1", RED, TODAS]),
+    ("planificar", ["O", "U", RED, INVERSAS]),
+    ("planificar_muchos", [["A", "P", "X", "O"], ["J", "S", "W", "U"], RED, INVERSAS, 2, VECINAS]),
+    ("planificar", ["200", "5", RED, TODAS]),
+    ("planificar", ["A", "H", RED, ["1", "3", "99", "1"]]),
+    ("planificar", ["A", "H", RED, []]),
+    ("planificar_muchos", [["K"], ["K"], RED, TODAS]),
+    ("planificar_muchos", [["X"], ["W"], RED, TODAS]),
+    ("planificar_muchos", [["X"], ["W"], RED, TODAS, 2, VECINAS]),
+    ("planificar_muchos", [["X"], ["W"], RED, TODAS, 2, {}]),
+    ("planificar_muchos", [["A"], ["G"], RED, TODAS, 2, VECINAS]),
+    ("planificar_muchos", [["A", "P", "X"], ["J", "S", "W"], RED, TODAS, 2, VECINAS]),
+    ("planificar_muchos", [["200", "1000"], ["5", "7", "30"], RED, TODAS]),
+    ("planificar_muchos", [["O"], ["T", "U"], RED, TODAS]),
+    ("planificar_muchos", [[], ["A"], RED, TODAS]),
+    ("tramo_en_secuencia", [["P", "Q", "R", "Q", "S"], "Q", "S"]),
+    ("tramo_en_secuencia", [["K", "L", "M", "K"], "K", "M"]),
+    ("tramo_en_secuencia", [["A", "B"], "B", "A"]),
+    ("tramo_en_secuencia", [["A", "B"], "A", "A"]),
+]
+
+
+def ejecutar_js(llamadas: list) -> list:
+    """Runs the calls in Node and returns the results."""
+    salida = subprocess.run(
+        ["node", str(RUNNER)],
+        input=json.dumps(llamadas),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=300,
+    )
+    return json.loads(salida.stdout)
+
+
+def ejecutar_py(fn: str, args: list):
+    """Runs one call in Python."""
+    return getattr(planner, fn)(*args)
+
+
+def como_json(valor) -> str:
+    """Serializes a value with key order and list order included."""
+    return json.dumps(valor, ensure_ascii=False)
+
+
+class TestParidadPlanner(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if shutil.which("node") is None:
+            if os.environ.get("CI"):
+                raise RuntimeError("Node is not installed")
+            raise unittest.SkipTest("Node is not installed")
+
+    def comparar(self, casos: list) -> None:
+        llamadas = [{"fn": fn, "args": args} for fn, args in casos]
+        resultados_js = ejecutar_js(llamadas)
+        self.assertEqual(len(resultados_js), len(casos))
+        for (fn, args), resultado_js in zip(casos, resultados_js, strict=True):
+            with self.subTest(fn=fn, origen=args[0], destino=args[1]):
+                self.assertEqual(como_json(ejecutar_py(fn, args)), como_json(resultado_js))
+
+    def test_red_sintetica(self):
+        self.comparar(CASOS)
+
+    def test_la_red_sintetica_cubre_los_topes_y_el_empate(self):
+        # Line h7 is the eighth line that reaches T and the shortest one.
+        self.assertEqual(planner.CAMINOS_POR_PARADA, 8)
+        rutas = planner.planificar("O", "U", RED, TODAS)
+        self.assertEqual(len(rutas), 6)
+        self.assertEqual(rutas[0][0]["linea"], "h7")
+        # The transfers at pa and qa cost the same. The first one found stays.
+        rutas = planner.planificar("S1", "E1", RED, TODAS)
+        self.assertEqual([t["bajar"] for t in rutas[0]], ["pa", "E1"])
+
+    @unittest.skipUnless(
+        all((DATA_DIR / n).exists() for n in ("red.json", "dias.json", "paradas.json")),
+        "data/ is not on disk",
+    )
+    def test_datos_reales(self):
+        red, dias = planner.cargar_datos(DATA_DIR)
+        paradas = ranking.cargar_paradas(DATA_DIR)
+        vecinas = {p: [list(v) for v in vs] for p, vs in ranking.vecindad(paradas).items()}
+        activas = sorted(dias.get("LV") or {lin for lins in dias.values() for lin in lins})
+        ids = sorted(paradas)
+        azar = random.Random(SEMILLA)
+        casos = []
+        for _ in range(CASOS_CON_DATOS):
+            origen, destino = azar.sample(ids, 2)
+            origenes = [p for p, _ in ranking.paradas_cercanas(*paradas[origen], paradas)]
+            destinos = [p for p, _ in ranking.paradas_cercanas(*paradas[destino], paradas)]
+            casos.append(("planificar_muchos", [origenes, destinos, red, activas, 2, vecinas]))
+        self.comparar(casos)
+
+
+if __name__ == "__main__":
+    unittest.main()
