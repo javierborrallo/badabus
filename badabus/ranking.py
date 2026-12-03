@@ -31,16 +31,19 @@ ESPERA_TRANSBORDO_MIN = 5      # assumed at a transfer with no known frequency
 ESPERA_SIN_DATO_MIN = 15
 
 RADIO_TIERRA_KM = 6371.0
+GRADOS_A_RADIANES = math.pi / 180
+# Cosine of 38.88 degrees, the latitude of Badajoz, written as a literal.
+COS_LATITUD = 0.7784623015670233
 
 
 def distancia_km(a: tuple[float, float], b: tuple[float, float]) -> float:
-    """Straight-line distance (haversine) between two (lat, lon) points, in kilometres."""
-    lat1, lon1 = math.radians(a[0]), math.radians(a[1])
-    lat2, lon2 = math.radians(b[0]), math.radians(b[1])
-    dlat, dlon = lat2 - lat1, lon2 - lon1
-    h = (math.sin(dlat / 2) ** 2 +
-         math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2)
-    return 2 * RADIO_TIERRA_KM * math.asin(math.sqrt(h))
+    """Straight-line distance between two (lat, lon) points, in kilometres.
+
+    Equirectangular projection at the latitude of Badajoz. Uses only +, -, *, / and sqrt.
+    """
+    dy = (b[0] - a[0]) * GRADOS_A_RADIANES
+    dx = (b[1] - a[1]) * GRADOS_A_RADIANES * COS_LATITUD
+    return RADIO_TIERRA_KM * math.sqrt(dx * dx + dy * dy)
 
 
 def cargar_shapes(data_dir: Path = DATA_DIR) -> dict:
@@ -166,10 +169,10 @@ def minutos_viaje(
 ) -> float:
     """Estimated ride time in minutes using cruising speed plus per-stop dwell time."""
     reales = reales or {}
-    return sum(
-        _minutos_tramo(tramo["linea"], tramo["subir"], tramo["bajar"], red, paradas, reales)
-        for tramo in ruta
-    )
+    total = 0.0
+    for tramo in ruta:
+        total += _minutos_tramo(tramo["linea"], tramo["subir"], tramo["bajar"], red, paradas, reales)
+    return total
 
 
 def minutos_andando(km: float) -> float:
@@ -649,7 +652,9 @@ def puntuar(
     for ruta in rutas:
         subir = ruta[0]["subir"]
         bajar = ruta[-1]["bajar"]
-        viaje = sum(viaje_tramo(t) for t in ruta)
+        viaje = 0.0
+        for t in ruta:
+            viaje += viaje_tramo(t)
         km = (andando_origen.get(subir, 0.0) + andando_destino.get(bajar, 0.0)
               + km_entre_tramos(ruta, paradas))
         andando = minutos_andando(km)
