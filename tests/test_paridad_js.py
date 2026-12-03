@@ -1,10 +1,12 @@
 import json
+import math
 import os
 import random
 import shutil
 import subprocess
 import tempfile
 import unittest
+import zlib
 from itertools import product
 from pathlib import Path
 
@@ -142,6 +144,346 @@ CASOS_FRECUENCIAS = [
 ]
 
 
+# Encoding of the values that JSON does not have. tests/paridad.mjs uses the same encoding.
+INF = "__inf__"
+NAN = "__nan__"
+
+
+def mapa(d: dict) -> dict:
+    """Encodes a dict whose key order matters. JS receives a Map."""
+    return {"__mapa__": [[k, mapa(v) if isinstance(v, dict) else v] for k, v in d.items()]}
+
+
+def codificar_reales(reales: dict) -> dict:
+    """Encodes the {(line, a, b): km} dict of distancias_por_tramo."""
+    return {"__reales__": [[*k, v] for k, v in reales.items()]}
+
+
+def revivir(valor):
+    """Decodes the encoded values, also inside lists and dicts."""
+    if valor == INF:
+        return math.inf
+    if valor == NAN:
+        return math.nan
+    if isinstance(valor, list):
+        return [revivir(v) for v in valor]
+    if isinstance(valor, dict):
+        if list(valor) == ["__mapa__"]:
+            return {k: revivir(v) for k, v in valor["__mapa__"]}
+        if list(valor) == ["__conjunto__"]:
+            return set(revivir(valor["__conjunto__"]))
+        if list(valor) == ["__reales__"]:
+            return {(lin, a, b): km for lin, a, b, km in valor["__reales__"]}
+        return {k: revivir(v) for k, v in valor.items()}
+    return valor
+
+
+# Synthetic network with coordinates for ranking. The ids are numeric text out of order,
+# so a plain JS object would reorder them. Stop "99" has no coordinates.
+PARADAS_R = {
+    "30": (38.8700, -6.9800),
+    "4": (38.8700, -6.9775),
+    "115": (38.8700, -6.9750),
+    "2": (38.8700, -6.9725),
+    "77": (38.8700, -6.9700),
+    "9": (38.8720, -6.9750),
+    "10": (38.8740, -6.9750),
+    "11": (38.8740, -6.9725),
+    "12": (38.8721, -6.9726),
+    "5": (38.8760, -6.9725),
+    "6": (38.8760, -6.9700),
+    "40": (38.8680, -6.9790),
+    "41": (38.8685, -6.9780),
+    "42": (38.8690, -6.9770),
+    "60": (38.8710, -6.9790),
+    "61": (38.8715, -6.9760),
+    "8": (38.8700, -6.9775),
+    # Stops on one latitude with dyadic longitudes. The distances between them are exact multiples.
+    "300": (38.875, -6.96875),
+    "301": (38.875, -6.96875 + 2 ** -7),
+    "302": (38.8765, -6.96875),
+    "303": (38.8765, -6.96875 + 2 ** -8),
+}
+RED_R = {
+    "1": ["30", "4", "115", "2", "77"],
+    "M3": ["4", "115", "2"],
+    "2": ["115", "9", "10", "11"],
+    "6": ["2", "12", "11", "5"],
+    "4": ["77", "6", "5"],
+    "N": ["10", "5", "6"],
+    "L": ["30", "99", "4", "8", "2"],
+    "7": ["2", "11"],
+    "Q": ["300", "301"],
+    "T": ["302", "303"],
+    "E0": ["30", "77"],
+    "E1": ["30", "6"],
+    "C1": ["40", "41", "4", "42", "40"],
+    "R": ["60", "4", "61", "4", "2"],
+    "B": ["9", "12", "6"],
+}
+SHAPES_R = {
+    "1": {
+        "1": [[38.8700, -6.9800], [38.8702, -6.9788], [38.8700, -6.9775], {"lat": "38.8701", "lon": -6.9762},
+              [38.8700, -6.9750], [38.8700, -6.9738], [38.8700, -6.9725], [38.8700, -6.9700]],
+        "2": [[38.8700, -6.9700], [38.8700, -6.9725], [38.8700, -6.9750], [38.8700, -6.9775], [38.8700, -6.9800]],
+        "3": [[38.8700, -6.9800], [38.8700, -6.9776], [38.8700, -6.9778], [38.8700, -6.9750],
+              [38.8700, -6.9738], [38.8700, -6.9725], [38.8700, -6.9700]],
+    },
+    "L": {"1": [[38.8700, -6.9800], [38.8700, -6.9775], [38.8700, -6.9725]]},
+    # Two shape points at the same distance from stop 300: the first one is the hit.
+    "Q": {"1": [[38.875, -6.96875 - 2 ** -8], [38.875, -6.96875 - 2 ** -11], [38.875, -6.96875 + 2 ** -11],
+                [38.875, -6.96875 + 2 ** -7]]},
+    # The road distance is exactly 3 times the straight distance.
+    "T": {"1": [[38.8765, -6.96875], [38.8765, -6.96875 - 2 ** -8], [38.8765, -6.96875 + 2 ** -8]]},
+    "2": {"1": [[38.8700, -6.9750], [38.8720, -6.9750], None, [1], {"lat": None, "lon": 1},
+                ["x", 2], [38.8730, -6.9752], [38.8740, -6.9750], [38.8740, -6.9725]]},
+    "6": {"1": [[38.8700, -6.9725]]},
+    "R": {"1": [[38.8710, -6.9790], [38.8700, -6.9775], [38.8715, -6.9760], [38.8700, -6.9775],
+                [38.8700, -6.9725]]},
+    "N": None,
+    "C1": {"1": [[38.8680, -6.9790], [38.8685, -6.9780], [38.8700, -6.9775], [38.8690, -6.9770],
+                 [38.8680, -6.9790]]},
+}
+HORARIOS_R = {
+    "1": {"LV": {"desde": "07:00", "hasta": "23:00", "frecuencia_min": 10}},
+    "M3": {"LV": {"desde": "07:00", "hasta": "09:00", "frecuencia_min": 20}},
+    "2": {"LV": {"desde": "06:00", "hasta": "23:59", "frecuencia_min": [15, 20]},
+          "SAB": {"desde": "08:00", "hasta": "14:00", "frecuencia_min": 30}},
+    "4": {"SAB": {"desde": "07:00", "hasta": "22:00", "frecuencia_min": 12}},
+    "B": {"LV": {"desde": "07:00", "hasta": "23:00", "frecuencia_min": 7}},
+    "R": {"LV": {"desde": "07:00", "hasta": "23:00", "frecuencia_min": 9}},
+    "C1": {"LV": {"desde": "07:00", "hasta": "08:10", "frecuencia_min": 15}},
+}
+REALES_R = ranking.distancias_por_tramo(RED_R, PARADAS_R, SHAPES_R)
+VECINAS_R = {p: [list(v) for v in vs] for p, vs in ranking.vecindad(PARADAS_R).items()}
+# Live waits. They cover a wait at the boarding stop, upstream and downstream of it,
+# Infinity, an ambiguous stop, a stop off the line, and the ties of round().
+ESPERAS_R = [
+    {},
+    {"30": {"1": 2.5, "L": INF}, "115": {"2": 3.5, "M3": 0.125, "1": 1.0}, "77": {"4": 4.0}},
+    {"4": {"1": 6.0, "R": 2.0, "C1": 0.375, "M3": 9.0}, "2": {"6": 1.0, "1": 0.0}, "9": {"B": 12.0, "2": 2.675}},
+    {"10": {"N": 3.0, "2": 1.0}, "5": {"4": 0.5}, "60": {"R": 5.0}, "61": {"R": 1.0}, "6": {"B": 30.0}},
+    {"2": {"6": 20.0, "1": 17.5, "M3": 1.5}, "12": {"B": 0.0, "6": 8.0}, "11": {"6": INF}},
+]
+ANDANDO_R = [
+    ({}, {}),
+    ({"30": 0.0, "4": 0.25, "60": 0.3, "40": 0.2}, {"77": 0.1, "11": 0.0, "5": 0.4, "6": 0.2}),
+    ({"115": 0.15, "2": 0.05}, {"11": 0.2, "10": 0.35, "6": 0.0}),
+    ({}, {"5": 0.3}),
+]
+MOMENTOS_R = [("LV", 480), ("LV", 535), ("LV", 1430), ("SAB", 840), ("DOM", 480), (None, 480), ("LV", None)]
+VIAJES_R = [
+    (["30", "4", "60", "40"], ["77", "11", "5", "6"]),
+    (["115", "2"], ["11", "10", "6"]),
+    (["4"], ["2"]),
+    (["30"], ["5"]),
+    (["4"], ["11"]),
+]
+RUTAS_A_MANO = [
+    [{"linea": "R", "subir": "4", "bajar": "2"}, {"linea": "6", "subir": "2", "bajar": "5"}],
+    [{"linea": "R", "subir": "60", "bajar": "61"}],
+    [{"linea": "C1", "subir": "41", "bajar": "40"}],
+    [{"linea": "1", "subir": "30", "bajar": "4"}, {"linea": "L", "subir": "4", "bajar": "2"}],
+    [{"linea": "1", "subir": "30", "bajar": "115"}, {"linea": "B", "subir": "9", "bajar": "6"}],
+    [{"linea": "M3", "subir": "4", "bajar": "2"}, {"linea": "6", "subir": "12", "bajar": "11"}],
+    [{"linea": "L", "subir": "30", "bajar": "2"}],
+    [{"linea": "1", "subir": "4", "bajar": "2"}, {"linea": "6", "subir": "2", "bajar": "11"}],
+    [{"linea": "M3", "subir": "4", "bajar": "2"}, {"linea": "7", "subir": "2", "bajar": "11"}],
+    [{"linea": "R", "subir": "4", "bajar": "2"}, {"linea": "6", "subir": "2", "bajar": "11"}],
+]
+
+# Scored routes for the filters, as lists of fields in the order of Puntuada.
+# Equal `comparable` values check the tie-breaks of _orden.
+
+
+def _puntuada(comparable, andando, lineas, paradas_ruta, espera=1.0, aviso=None, alternativas=None):
+    ruta = [{"linea": lin, "subir": a, "bajar": b} for lin, (a, b) in zip(lineas, paradas_ruta, strict=True)]
+    for i, alt in (alternativas or {}).items():
+        ruta[i]["alternativas"] = alt
+    return [comparable, comparable, 3.0, espera, None, andando, 0.0, aviso, ruta]
+
+
+PUNTUADAS_R = [
+    _puntuada(20.0, 3.0, ["1", "2"], [("A", "B"), ("B", "C")]),
+    _puntuada(20.0, 1.0, ["1"], [("A", "C")]),
+    _puntuada(20.0, 2.0, ["M3"], [("A", "C")]),
+    _puntuada(20.0, 0.5, ["B"], [("A", "D")]),
+    _puntuada(20.0, 2.0, ["7", "2"], [("A", "B"), ("B", "C")]),
+    _puntuada(19.0, 4.0, ["6", "4"], [("A", "B"), ("B", "C")], espera=None),
+    _puntuada(25.0, 0.5, ["6", "B"], [("A", "B"), ("B", "C")]),
+    _puntuada(18.0, 1.0, ["6"], [("A", "C")], aviso="fuera_de_servicio"),
+    _puntuada(21.0, 1.0, ["4"], [("A", "C")]),
+    _puntuada(22.0, 1.0, ["M3"], [("D", "C")], alternativas={0: ["1"]}),
+    _puntuada(21.5, 1.0, ["1"], [("D", "E")], alternativas={0: ["M3"]}),
+    _puntuada(20.0, 2.0, ["1", "2", "B"], [("A", "B"), ("B", "C"), ("C", "D")]),
+]
+CASOS_FILTROS = [
+    (f"ranking.{fn}", [filas])
+    for fn in ("_fusionar_por_paradas", "_sin_dominadas", "_sin_rodeos", "_una_por_combinacion")
+    for filas in (PUNTUADAS_R, PUNTUADAS_R[::-1], PUNTUADAS_R[:1], [])
+]
+
+
+def _horario_empate():
+    """Timetables that make `comparable` of one route equal to a target, to test the ties of puntuar.
+
+    Route E1 has no live wait, so its `comparable` is viaje + andando * PESO_ANDANDO + frecuencia / 2.
+    The frequency of its line is chosen so that this sum is exactly 1.5 times the best route.
+    """
+    mejor = ranking.puntuar([RUTAS_EMPATE[0]], RED_R, PARADAS_R, {}, None, None, HORARIOS_EMPATE, "LV", 600, REALES_R)
+    assert mejor and mejor[0]["aviso_espera"] == "sin_datos"
+    viaje = ranking.minutos_viaje(RUTAS_EMPATE[0], RED_R, PARADAS_R, REALES_R)
+    objetivo = (viaje + HORARIOS_EMPATE["E0"]["LV"]["frecuencia_min"] / 2) * ranking.FACTOR_DESCARTE
+    viaje_e1 = ranking.minutos_viaje(RUTAS_EMPATE[1], RED_R, PARADAS_R, REALES_R)
+    mitad = objetivo - viaje_e1
+    assert viaje_e1 + mitad == objetivo
+    return {**HORARIOS_EMPATE, "E1": {"LV": {"desde": "07:00", "hasta": "23:00", "frecuencia_min": mitad * 2}}}
+
+
+HORARIOS_EMPATE = {"E0": {"LV": {"desde": "07:00", "hasta": "23:00", "frecuencia_min": 10}}}
+RUTAS_EMPATE = [
+    [{"linea": "E0", "subir": "30", "bajar": "77"}],
+    [{"linea": "E1", "subir": "30", "bajar": "6"}],
+]
+
+
+def _rutas_r(origenes, destinos, tipo):
+    activas = [lin for lin in RED_R if tipo != "DOM" or lin in ("1", "2", "6", "R")]
+    return planner.planificar_muchos(origenes, destinos, RED_R, activas, 2, VECINAS_R)
+
+
+def _casos_puntuar():
+    casos = []
+    for (origenes, destinos), (ao, ad), esperas, (tipo, ahora) in product(
+        VIAJES_R, ANDANDO_R, ESPERAS_R, MOMENTOS_R
+    ):
+        rutas = _rutas_r(origenes, destinos, tipo)
+        casos.append(("ranking.puntuar", [
+            rutas, RED_R, mapa(PARADAS_R), mapa(esperas), mapa(ao), mapa(ad),
+            HORARIOS_R, tipo, ahora, codificar_reales(REALES_R),
+        ]))
+    for esperas, (tipo, ahora) in product(ESPERAS_R, MOMENTOS_R):
+        casos.append(("ranking.puntuar", [
+            RUTAS_A_MANO, RED_R, mapa(PARADAS_R), mapa(esperas), mapa(ANDANDO_R[1][0]), None,
+            HORARIOS_R, tipo, ahora, codificar_reales(REALES_R),
+        ]))
+    rutas = _rutas_r(["30"], ["5"], "LV")
+    casos += [
+        ("ranking.puntuar", [rutas, RED_R, mapa({}), mapa({}), None, None, None, None, None, None]),
+        ("ranking.puntuar", [rutas[:2], RED_R, mapa({}), mapa({})]),
+        ("ranking.puntuar", [[], RED_R, mapa(PARADAS_R), mapa({})]),
+        ("ranking.puntuar", [RUTAS_EMPATE, RED_R, mapa(PARADAS_R), mapa({}), None, None, _horario_empate(), "LV", 600,
+                             codificar_reales(REALES_R)]),
+        ("ranking.puntuar", [
+            [[{"linea": lin, "subir": a, "bajar": b}] for a, b in (("4", "115"), ("115", "2")) for lin in ("1", "M3")],
+            RED_R, mapa(PARADAS_R), mapa({"4": {"1": 1.0, "M3": 9.0}, "115": {"1": 9.0, "M3": 0.5}}),
+            None, None, None, None, None, codificar_reales(REALES_R),
+        ]),
+        ("ranking.puntuar", [[RUTAS_A_MANO[2], RUTAS_A_MANO[5]], RED_R, mapa(PARADAS_R), mapa(ESPERAS_R[2]),
+                             None, None, HORARIOS_R, "LV", 600]),
+        ("ranking.puntuar", [rutas, RED_R, mapa(PARADAS_R), mapa(ESPERAS_R[1])]),
+        ("ranking.puntuar", [rutas, RED_R, mapa(PARADAS_R), mapa(ESPERAS_R[2]), None, None, {}, "LV", 480]),
+        ("ranking.puntuar", [rutas, RED_R, mapa(PARADAS_R), mapa(ESPERAS_R[2]), None, None, HORARIOS_R, "", 480]),
+    ]
+    return casos
+
+
+VALORES_REDONDEO = [
+    0.5, 1.5, 2.5, -0.5, -1.5, -2.5, 0.49999999999999994, 2.5000000000000004, 0.0, -0.0, 7.0,
+    0.125, 0.375, 0.625, 0.875, 1.125, 2.675, 1.005, 0.115, -0.125, -2.675, 0.001, -0.001,
+    12.345, 1e-9, 1234567.125, 999.995, 0.045, 33.333333333333336,
+]
+TIEMPOS_R = [
+    {"linea": "LÍNEA 2", "tiempo": "4 Minutos."},
+    {"linea": "línea   1", "tiempo": "Próximo."},
+    {"linea": "Linea\x1c1", "tiempo": "PROXIMO"},
+    {"linea": "LıNEA BGM1", "tiempo": "sin datos"},
+    {"linea": "LİNEA\x85BGM2", "tiempo": "12 min, 3 min"},
+    {"linea": "\ufeffLÍNEA 2", "tiempo": "\u0664\uff15 min"},
+    {"linea": "  BGM1  ", "tiempo": "07"},
+    {"linea": "LÍNEA 2", "tiempo": "1 minuto"},
+    {"tiempo": "2"},
+    {"linea": None, "tiempo": None},
+    {"linea": 4, "tiempo": True},
+    {"linea": "LÍNEAX", "tiempo": "próximo"},
+    {"linea": "LÍNEA 2\t", "tiempo": "pRóXiMo"},
+    {"linea": "LÍNEA\u3000N", "tiempo": "\U0001d7d9 min"},
+    {"linea": "1", "tiempo": "PRÓXİMO"},
+    {"linea": "2", "tiempo": "próxımo"},
+]
+CASOS_RANKING = [
+    ("ranking.distancia_km", [a, b])
+    for a, b in product(list(PARADAS_R.values())[:6], list(PARADAS_R.values())[3:9])
+] + [
+    ("ranking._puntos", [SHAPES_R["2"]["1"]]),
+    ("ranking._puntos", [[{"lat": " 38.5 ", "lon": "-6_9.5"}, {"lat": "1e1", "lon": "inf"}, ["1.", ".5", 9],
+                         [True, False], {"lat": "", "lon": 1}, {"lat": "1__0", "lon": 1}, {"lon": 1},
+                         {"lat": "-nan", "lon": "1_0"}, {"lat": "+.5e-1_0", "lon": "\u20031"}]]),
+    ("ranking._pasos_en_trazado", [PARADAS_R["4"], SHAPES_R["R"]["1"]]),
+    ("ranking._pasos_en_trazado", [PARADAS_R["4"], SHAPES_R["R"]["1"], 0.2]),
+    ("ranking._pasos_en_trazado", [PARADAS_R["6"], SHAPES_R["1"]["2"]]),
+    ("ranking._pasos_en_trazado", [(38.87, -6.9762), [[38.87, -6.975], [38.87, -6.9774], [38.8701, -6.975]]]),
+    ("ranking.distancias_por_tramo", [RED_R, mapa(PARADAS_R), SHAPES_R]),
+    ("ranking.distancias_por_tramo", [RED_R, mapa(PARADAS_R), {}]),
+    ("ranking.minutos_andando", [0.0]),
+    ("ranking.minutos_andando", [0.3]),
+    ("ranking.vecindad", [mapa(PARADAS_R)]),
+    ("ranking.vecindad", [mapa(PARADAS_R), 0.5]),
+    ("ranking.vecindad", [mapa({})]),
+    ("ranking.vecindad", [mapa(PARADAS_R), ranking.distancia_km(PARADAS_R["4"], PARADAS_R["115"])]),
+    ("ranking.paradas_cercanas", [38.8700, -6.9760, mapa(PARADAS_R)]),
+    ("ranking.paradas_cercanas", [38.8701, -6.9775, mapa(PARADAS_R)]),
+    ("ranking.paradas_cercanas", [40.0, -3.7, mapa(PARADAS_R)]),
+    ("ranking.km_entre_tramos", [RUTAS_A_MANO[5], mapa(PARADAS_R)]),
+    ("ranking.km_entre_tramos", [RUTAS_A_MANO[0] + [{"linea": "x", "subir": "99", "bajar": "4"}], mapa(PARADAS_R)]),
+    ("ranking.minutos_viaje", [RUTAS_A_MANO[3], RED_R, mapa(PARADAS_R)]),
+    ("ranking.minutos_viaje", [RUTAS_A_MANO[3], RED_R, mapa(PARADAS_R), codificar_reales(REALES_R)]),
+    ("ranking._km_tramo", ["1", "30", "77", RED_R, mapa(PARADAS_R), codificar_reales(REALES_R)]),
+    ("ranking._minutos_tramo", ["R", "4", "2", RED_R, mapa(PARADAS_R), codificar_reales(REALES_R)]),
+    ("ranking._minutos_tramo", ["L", "30", "4", RED_R, mapa({"4": PARADAS_R["4"]}), codificar_reales({})]),
+    ("ranking.codigo_linea", [""]),
+    ("ranking.minutos_espera", [""]),
+    ("ranking.esperas_por_linea", [TIEMPOS_R]),
+    ("ranking.esperas_por_linea", [[]]),
+    ("ranking.paradas_ambiguas", [RED_R["R"]]),
+    ("ranking.paradas_ambiguas", [RED_R["C1"]]),
+    ("ranking.paradas_ambiguas", [["A", "A"]]),
+    ("ranking.paradas_ambiguas", [["A"]]),
+    ("ranking.redondear", [VALORES_REDONDEO]),
+    ("ranking.redondear2", [VALORES_REDONDEO]),
+    ("ranking._resolver_espera", ["1", [], 0.0, False, HORARIOS_R, "LV", 480]),
+    ("ranking._resolver_espera", ["M3", [5.6], 0.0, False, HORARIOS_R, "LV", 535]),
+    ("ranking._resolver_espera", ["M3", [3.0], 0.0, False, HORARIOS_R, "LV", 600]),
+    ("ranking._resolver_espera", ["M3", [1.0, 30.0], 1.0, True, HORARIOS_R, "LV", 535]),
+    ("ranking._resolver_espera", ["M3", [1.0, 4.0], 1.0, True, HORARIOS_R, "LV", 535]),
+    ("ranking._resolver_espera", ["2", [-1.0, 1.0], 0.5, False, HORARIOS_R, "SAB", 480]),
+    ("ranking._resolver_espera", ["2", [1.0], 0.5, True, HORARIOS_R, "SAB", 480]),
+    ("ranking._resolver_espera", ["6", [3.0], 0.0, False, {}, "LV", 480]),
+    ("ranking._resolver_espera", ["6", [3.0], 0.0, False, HORARIOS_R, None, 480]),
+    ("ranking._espera_en_transbordos", [RUTAS_A_MANO[0], RED_R, mapa(PARADAS_R), mapa(ESPERAS_R[4]),
+                                        HORARIOS_R, "LV", 480, 1.5]),
+    ("ranking._espera_en_transbordos", [RUTAS_A_MANO[4], RED_R, mapa(PARADAS_R), mapa(ESPERAS_R[2]),
+                                        HORARIOS_R, "LV", 480, 0.0, codificar_reales(REALES_R)]),
+    ("ranking._espera_en_transbordos", [RUTAS_A_MANO[5], RED_R, mapa(PARADAS_R), mapa({}),
+                                        {}, "LV", 480, 0.0]),
+    ("ranking._espera_en_transbordos", [RUTAS_A_MANO[1], RED_R, mapa(PARADAS_R), mapa({}),
+                                        {}, "LV", 480, 0.0]),
+] + [
+    ("ranking.codigo_linea", [fila.get("linea", "")]) for fila in TIEMPOS_R
+] + [
+    ("ranking.minutos_espera", [fila.get("tiempo", "")]) for fila in TIEMPOS_R
+] + [
+    ("ranking.pasadas_en_parada", [linea, parada, mapa(esperas), RED_R, mapa(PARADAS_R), reales, intervalo, indice])
+    for linea, parada, indice in [
+        ("1", "115", None), ("1", "2", None), ("1", "30", None), ("R", "4", None), ("R", "4", 3),
+        ("R", "61", None), ("R", "2", 4), ("C1", "40", None), ("C1", "4", None), ("2", "9", None),
+        ("6", "11", None), ("1", "zz", None),
+    ]
+    for esperas in ESPERAS_R[1:]
+    for reales, intervalo in [(codificar_reales(REALES_R), 10), (None, None), (codificar_reales({}), 0)]
+] + CASOS_FILTROS + _casos_puntuar()
+
+
 def _barrido(lineas, nombres, tipos, minutos_del_dia):
     """Calls en_servicio and intervalo_min for each line, day type and minute, in that order."""
     return [
@@ -160,7 +502,27 @@ def _cargar_datos(datos):
         return frecuencias.cargar(Path(d))
 
 
-MODULOS = {"frecuencias": frecuencias, "planner": planner}
+def _distancias_por_tramo(*args):
+    """Returns distancias_por_tramo as [[line, a, b, km]], sorted by line, a and b."""
+    return sorted([*k, v] for k, v in ranking.distancias_por_tramo(*args).items())
+
+
+def _filtro(fn):
+    """Runs a filter of ranking on scored routes given as lists of fields."""
+    return lambda filas: fn([ranking.Puntuada(*fila) for fila in filas])
+
+
+ENVOLTORIOS = {
+    "ranking._fusionar_por_paradas": _filtro(ranking._fusionar_por_paradas),
+    "ranking._sin_dominadas": _filtro(ranking._sin_dominadas),
+    "ranking._sin_rodeos": _filtro(ranking._sin_rodeos),
+    "ranking._una_por_combinacion": _filtro(ranking._una_por_combinacion),
+    "ranking.distancias_por_tramo": _distancias_por_tramo,
+    "ranking.redondear": lambda valores: [round(x) for x in valores],
+    "ranking.redondear2": lambda valores: [round(x, 2) for x in valores],
+}
+
+MODULOS = {"frecuencias": frecuencias, "planner": planner, "ranking": ranking}
 
 
 def ejecutar_js(llamadas: list) -> list:
@@ -173,11 +535,14 @@ def ejecutar_js(llamadas: list) -> list:
         check=True,
         timeout=300,
     )
-    return json.loads(salida.stdout)
+    return revivir(json.loads(salida.stdout))
 
 
 def ejecutar_py(fn: str, args: list):
     """Runs one call in Python."""
+    args = revivir(args)
+    if fn in ENVOLTORIOS:
+        return ENVOLTORIOS[fn](*args)
     if fn == "frecuencias.cargar_datos":
         return _cargar_datos(*args)
     if fn == "frecuencias.barrido":
@@ -187,10 +552,19 @@ def ejecutar_py(fn: str, args: list):
 
 
 def _enteros(valor):
-    """Converts floats with an integer value to int, also inside lists and dicts."""
+    """Converts floats with an integer value to int, also inside lists and dicts.
+
+    It also converts inf to INF, nan to NAN and a set to a sorted list.
+    """
+    if valor == math.inf:
+        return INF
+    if isinstance(valor, float) and math.isnan(valor):
+        return NAN
     if isinstance(valor, float) and valor.is_integer():
         return int(valor)
-    if isinstance(valor, list):
+    if isinstance(valor, set):
+        return sorted(valor)
+    if isinstance(valor, (list, tuple)):
         return [_enteros(v) for v in valor]
     if isinstance(valor, dict):
         return {k: _enteros(v) for k, v in valor.items()}
@@ -283,6 +657,70 @@ class TestParidadPlanner(ParidadJS):
             origenes = [p for p, _ in ranking.paradas_cercanas(*paradas[origen], paradas)]
             destinos = [p for p, _ in ranking.paradas_cercanas(*paradas[destino], paradas)]
             casos.append(("planificar_muchos", [origenes, destinos, red, activas, 2, vecinas]))
+        self.comparar(casos)
+
+
+class TestParidadRanking(ParidadJS):
+    def test_red_sintetica(self):
+        self.comparar(CASOS_RANKING)
+
+    def test_la_red_sintetica_cubre_cada_rama(self):
+        avisos = set()
+        alternativas = 0
+        for _, args in _casos_puntuar():
+            for r in ranking.puntuar(*revivir(args)):
+                avisos.add(r["aviso_espera"])
+                alternativas += any("alternativas" in t for t in r["tramos"])
+        self.assertEqual(avisos, {None, "sin_datos", "no_llegas", "fuera_de_servicio"})
+        self.assertGreater(alternativas, 0)
+        # The dyadic stops give exact ties in _pasos_en_trazado and in the 3x limit of distancias_por_tramo.
+        self.assertEqual(ranking._pasos_en_trazado(PARADAS_R["300"], ranking._puntos(SHAPES_R["Q"]["1"])), [1])
+        recta = ranking.distancia_km(PARADAS_R["302"], PARADAS_R["303"])
+        self.assertEqual(REALES_R[("T", "302", "303")], recta * 3)
+        # The tie of FACTOR_DESCARTE keeps the route.
+        empate = ranking.puntuar(RUTAS_EMPATE, RED_R, PARADAS_R, {}, None, None, _horario_empate(), "LV", 600, REALES_R)
+        self.assertEqual(len(empate), 2)
+        # round() ties: Python rounds half to even.
+        self.assertEqual(round(2.5), 2)
+        self.assertEqual(round(0.125, 2), 0.12)
+
+    @unittest.skipUnless(
+        all((DATA_DIR / n).exists() for n in ("red.json", "dias.json", "paradas.json", "shapes.json")),
+        "data/ is not on disk",
+    )
+    def test_datos_reales(self):
+        red, dias = planner.cargar_datos(DATA_DIR)
+        paradas = ranking.cargar_paradas(DATA_DIR)
+        shapes = ranking.cargar_shapes(DATA_DIR)
+        horarios = frecuencias.cargar(DATA_DIR)
+        reales = ranking.distancias_por_tramo(red, paradas, shapes)
+        vecinas = ranking.vecindad(paradas)
+        casos = [
+            ("ranking.distancias_por_tramo", [red, mapa(paradas), shapes]),
+            ("ranking.vecindad", [mapa(paradas)]),
+        ]
+        ids = sorted(paradas)
+        azar = random.Random(SEMILLA)
+        for n in range(CASOS_CON_DATOS):
+            a, b = azar.sample(ids, 2)
+            po = (paradas[a][0] + azar.uniform(-0.002, 0.002), paradas[a][1] + azar.uniform(-0.002, 0.002))
+            pd = (paradas[b][0] + azar.uniform(-0.002, 0.002), paradas[b][1] + azar.uniform(-0.002, 0.002))
+            casos.append(("ranking.paradas_cercanas", [*po, mapa(paradas)]))
+            if n >= 6:
+                continue
+            co = ranking.paradas_cercanas(*po, paradas)
+            cd = ranking.paradas_cercanas(*pd, paradas)
+            tipo, ahora = [("LV", 480), ("SAB", 840), ("DOM", 1290)][n % 3]
+            rutas = planner.planificar_muchos(
+                [p for p, _ in co], [p for p, _ in cd], red, dias.get(tipo) or [], vecinas=vecinas)
+            # Fake live waits from a hash of stop and line, as in the pass-1 script.
+            esperas = {p: {lin: float(zlib.crc32(f"{p}-{lin}".encode()) % 25) for lin in red if p in red[lin]}
+                       for p, _ in co[:8]}
+            for viva in ({}, esperas):
+                casos.append(("ranking.puntuar", [
+                    rutas, red, mapa(paradas), mapa(viva), mapa(dict(co)), mapa(dict(cd)),
+                    horarios, tipo, ahora, codificar_reales(reales),
+                ]))
         self.comparar(casos)
 
 

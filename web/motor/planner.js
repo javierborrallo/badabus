@@ -26,7 +26,7 @@ function indexar(red, activas) {
 }
 
 // Compares two strings by code point, as sorted() does in Python.
-function compararTexto(a, b) {
+export function compararTexto(a, b) {
   const pa = [...a];
   const pb = [...b];
   const n = Math.min(pa.length, pb.length);
