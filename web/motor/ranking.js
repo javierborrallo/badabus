@@ -42,6 +42,7 @@ const PROXIMO = /[Pp][Rr][ÓóOo][Xx][Iiİı][Mm][Oo]/;
 const DIGITOS = /\p{Nd}+/u;
 const BORDES = new RegExp(`^[${ESPACIO}]+|[${ESPACIO}]+$`, "g");
 const DIGITO = /^\p{Nd}$/u;
+const ENTERO = /^[+-]?\p{Nd}(_?\p{Nd})*$/u;
 const ALIAS_LINEA = new Map([["BGM1", "BG1"], ["BGM2", "BG2"]]);
 
 // Returns the key of a leg in `reales`.
@@ -50,7 +51,7 @@ export function claveTramo(linea, a, b) {
 }
 
 // Returns the value as str() does in Python, for the JSON types.
-function textoPy(valor) {
+export function textoPy(valor) {
   if (valor === null || valor === undefined) return "None";
   if (valor === true) return "True";
   if (valor === false) return "False";
@@ -58,7 +59,7 @@ function textoPy(valor) {
 }
 
 // Returns the truth value of the value as bool() does in Python, for the JSON types and Map.
-function verdadPy(valor) {
+export function verdadPy(valor) {
   if (valor instanceof Map || valor instanceof Set) return valor.size > 0;
   if (Array.isArray(valor)) return valor.length > 0;
   if (valor !== null && typeof valor === "object") return Object.keys(valor).length > 0;
@@ -66,7 +67,7 @@ function verdadPy(valor) {
 }
 
 // Converts a value to a float as float() does in Python. Accepts ASCII digits only. Returns null on error.
-function decimalPy(valor) {
+export function decimalPy(valor) {
   if (typeof valor === "number") return valor;
   if (typeof valor === "boolean") return valor ? 1 : 0;
   if (typeof valor !== "string") return null;
@@ -76,6 +77,23 @@ function decimalPy(valor) {
   const numero = /^[+-]?(\d(_?\d)*(\.(\d(_?\d)*)?)?|\.\d(_?\d)*)([eE][+-]?\d(_?\d)*)?$/;
   if (!numero.test(limpio)) return null;
   return Number(limpio.replace(/_/g, ""));
+}
+
+// Removes the leading and trailing whitespace as str.strip() does in Python.
+export function recortarPy(texto) {
+  return texto.replace(BORDES, "");
+}
+
+// Converts a text to an integer as int() does in Python. Accepts Unicode digits. Returns null on error.
+export function enteroPy(texto) {
+  const limpio = recortarPy(texto);
+  if (!ENTERO.test(limpio)) return null;
+  let cifras = "";
+  for (const caracter of limpio) {
+    if (caracter !== "+" && caracter !== "-" && caracter !== "_") cifras += String(valorDigito(caracter));
+  }
+  const numero = Number(cifras);
+  return limpio[0] === "-" && numero !== 0 ? -numero : numero;
 }
 
 // Returns the value of a Unicode decimal digit. Each block of digits holds 0 to 9 in order.

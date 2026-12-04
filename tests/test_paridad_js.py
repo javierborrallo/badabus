@@ -7,10 +7,14 @@ import subprocess
 import tempfile
 import unittest
 import zlib
+from datetime import date
 from itertools import product
 from pathlib import Path
+from unittest import mock
+from urllib.parse import urlencode
 
-from badabus import frecuencias, planner, ranking
+from badabus import bus_data_api as api
+from badabus import dia, frecuencias, geocoder, planner, ranking, server
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 RUNNER = BASE_DIR / "tests" / "paridad.mjs"
@@ -722,6 +726,344 @@ class TestParidadRanking(ParidadJS):
                     horarios, tipo, ahora, codificar_reales(reales),
                 ]))
         self.comparar(casos)
+
+
+# Fake network for api.js, dia.js and geocoder.js. A case gives a map {url: body}.
+# A body of None is a network failure. tests/paridad.mjs builds the same fake.
+URL_CONFIG = "/data/config.json"
+CONFIG = {URL_CONFIG: json.dumps({"api_base": api.BUS_API_BASE, "dia_linea_id": "002_A"})}
+FALLOS_API = (OSError, ValueError, KeyError, TypeError, AttributeError)
+
+
+def url_api(**params) -> str:
+    return f"{api.BUS_API_BASE}?{urlencode(params)}"
+
+
+def _respondedor(mapa_urls: dict):
+    """Returns a fetcher that answers from the map, and the list of the urls it receives."""
+    pedidas = []
+
+    def fetcher(url, timeout=10):
+        pedidas.append(url)
+        if url not in mapa_urls:
+            raise AssertionError(f"unexpected url: {url}")
+        if mapa_urls[url] is None:
+            raise OSError("fake network failure")
+        return mapa_urls[url].encode("utf-8")
+
+    return fetcher, pedidas
+
+
+def _tiempos(parada, mapa_urls):
+    fetcher, pedidas = _respondedor(mapa_urls)
+    try:
+        resultado = api.parse_tiempos(api.fetch_json("tiempos", fetcher=fetcher, parada=parada))
+    except FALLOS_API:
+        resultado = None
+    return [resultado, pedidas]
+
+
+def _fetch_dia(linea, mapa_urls):
+    fetcher, pedidas = _respondedor(mapa_urls)
+    try:
+        resultado = list(api.fetch_dia(linea, fetcher=fetcher))
+    except FALLOS_API:
+        resultado = None
+    return [resultado, pedidas]
+
+
+def _esperas_en_vivo(paradas, mapa_urls):
+    """Runs esperas_en_vivo with an empty cache. The stops and the urls come back sorted."""
+    fetcher, pedidas = _respondedor(mapa_urls)
+    original = api.fetch_json
+    server.limpiar_cache_esperas()
+    try:
+        with mock.patch.object(api, "fetch_json", lambda action, **p: original(action, fetcher=fetcher, **p)):
+            esperas = server.esperas_en_vivo(set(paradas))
+    finally:
+        server.limpiar_cache_esperas()
+    return [{p: esperas[p] for p in sorted(esperas)}, sorted(pedidas)]
+
+
+def _con_red(fn):
+    def envoltorio(*args):
+        fetcher, pedidas = _respondedor(args[-1])
+        return [fn(*args[:-1], fetcher=fetcher), pedidas]
+    return envoltorio
+
+
+ENVOLTORIOS.update({
+    "api.tiempos": _tiempos,
+    "api.fetch_dia": _fetch_dia,
+    "api.metros_de": lambda valores: [api.metros_de(v) for v in valores],
+    "api.paradas_representativas": lambda rutas, red, andando, limite: server.paradas_representativas(
+        rutas, red, andando_origen=andando, limite=limite),
+    "api.esperas_en_vivo": _esperas_en_vivo,
+    "dia.tipo_dia_local": lambda texto: dia.tipo_dia_local(date.fromisoformat(texto)),
+    "geocoder.buscar": _con_red(geocoder.buscar),
+    "geocoder.direccion": _con_red(geocoder.direccion),
+})
+
+
+def _cuerpo(**payload) -> str:
+    return json.dumps(payload, ensure_ascii=False)
+
+
+FILAS_TIEMPOS = [
+    {"linea": "LÍNEA 2", "distancia": "21795m", "tiempo": "4 Minutos."},
+    {"linea": "L9", "distancia": "0m", "tiempo": "Próximo."},
+    {"linea": "L9", "distancia": None, "tiempo": "12 Minutos."},
+    {"linea": "C1", "distancia": " 1_000 m", "tiempo": ""},
+    {"linea": "C2", "distancia": "\u0661\u0662m", "tiempo": "x"},
+    {"linea": "M2", "distancia": 12, "tiempo": "2 Minutos."},
+]
+METROS = [
+    "21795m", "0m", "m", "", None, "12.5m", "-3m", "+4mm", " 7 m", "7m ", "1_000m", "1__0m",
+    "_1m", "\u0661\u0662m", "\u00b2m", "abc", 12, True, False, "\u00a012\u3000m",
+]
+URL_201 = url_api(action="tiempos", parada="201")
+CASOS_API = [
+    ("api.metros_de", [METROS]),
+    ("api.tiempos", ["201", {**CONFIG, URL_201: _cuerpo(ok=True, data=FILAS_TIEMPOS)}]),
+    ("api.tiempos", ["201", {**CONFIG, URL_201: _cuerpo(ok=True, data=[])}]),
+    ("api.tiempos", ["201", {**CONFIG, URL_201: _cuerpo(ok=False, data=[])}]),
+    ("api.tiempos", ["201", {**CONFIG, URL_201: _cuerpo(ok=True)}]),
+    ("api.tiempos", ["201", {**CONFIG, URL_201: _cuerpo(data=[])}]),
+    ("api.tiempos", ["201", {**CONFIG, URL_201: _cuerpo(ok=0, data=[])}]),
+    ("api.tiempos", ["201", {**CONFIG, URL_201: _cuerpo(ok="", data=[])}]),
+    ("api.tiempos", ["201", {**CONFIG, URL_201: _cuerpo(ok=[], data=[])}]),
+    ("api.tiempos", ["201", {**CONFIG, URL_201: _cuerpo(ok=None, data=[])}]),
+    ("api.tiempos", ["201", {**CONFIG, URL_201: _cuerpo(ok=[0], data=[])}]),
+    ("api.tiempos", ["201", {**CONFIG, URL_201: _cuerpo(ok=1, data=[{"distancia": "1m", "tiempo": ""}])}]),
+    ("api.tiempos", ["201", {**CONFIG, URL_201: "not json"}]),
+    ("api.tiempos", ["201", {**CONFIG, URL_201: None}]),
+    ("api.tiempos", ["0042", {**CONFIG, url_api(action="tiempos", parada="0042"): _cuerpo(ok=True, data=[])}]),
+] + [
+    ("api.fetch_dia", ["002_A", {**CONFIG, url_api(action="correspondencias", linea="002_A"): cuerpo}])
+    for cuerpo in (
+        _cuerpo(ok=True, current_tipo_dia="LV", etiqueta_dia="Horario L - V", data={}),
+        _cuerpo(ok=True),
+        _cuerpo(ok=True, current_tipo_dia=None, etiqueta_dia=""),
+        _cuerpo(ok=False, current_tipo_dia="LV"),
+        "[]",
+        "nope",
+        None,
+    )
+] + [
+    ("dia.tipo_dia_local", [f"2026-07-{d}"]) for d in range(20, 27)
+] + [
+    ("dia.tipo_dia_local", ["2028-02-29"]),
+    ("dia.tipo_dia_local", ["2026-12-31"]),
+]
+
+# Network for paradas_representativas. "B" repeats in the middle of line 2, so it is ambiguous.
+# "G" closes the loop of line 3, so it is not ambiguous.
+RED_REP = {
+    "1": ["A", "B", "C", "D", "E"],
+    "2": ["B", "X", "B", "F"],
+    "3": ["G", "H", "I", "G"],
+    "4": ["J", "K"],
+    "5": ["L", "M"],
+    "6": ["N", "P"],
+    "7": ["Q", "R"],
+    "8": ["S", "T", "U", "T", "V"],
+}
+
+
+def _ruta(*tramos):
+    return [{"linea": lin, "subir": s, "bajar": b} for lin, s, b in tramos]
+
+
+RUTAS_REP = [
+    _ruta(("1", "A", "E")),
+    _ruta(("1", "C", "E")),
+    _ruta(("1", "B", "D"), ("4", "J", "K")),
+    _ruta(("2", "B", "F")),
+    _ruta(("2", "X", "F")),
+    _ruta(("3", "G", "I")),
+    _ruta(("3", "H", "I")),
+    _ruta(("4", "J", "K")),
+    _ruta(("5", "L", "M")),
+    _ruta(("6", "N", "P")),
+    _ruta(("7", "Q", "R")),
+    _ruta(("9", "Z", "Y")),
+    _ruta(("8", "S", "V")),
+    _ruta(("8", "T", "V")),
+    [],
+]
+ANDANDO_REP = {"A": 0.5, "C": 0.1, "B": 0.4, "X": 0.4, "G": 0.3, "J": 0.2, "L": 0.6, "N": 0.6, "Q": 0.05}
+CASOS_REPRESENTATIVAS = [
+    ("api.paradas_representativas", [RUTAS_REP, RED_REP, mapa(ANDANDO_REP), limite])
+    for limite in (None, 0, 1, 3, 6, 20)
+] + [
+    ("api.paradas_representativas", [RUTAS_REP, RED_REP, None, 6]),
+    ("api.paradas_representativas", [[_ruta(("2", "B", "F"))], RED_REP, None, None]),
+    ("api.paradas_representativas", [[], RED_REP, None, 6]),
+]
+CASOS_ESPERAS = [
+    ("api.esperas_en_vivo", [["201", "5", "30", "7"], {
+        **CONFIG,
+        URL_201: _cuerpo(ok=True, data=FILAS_TIEMPOS),
+        url_api(action="tiempos", parada="5"): None,
+        url_api(action="tiempos", parada="30"): _cuerpo(ok=False),
+        url_api(action="tiempos", parada="7"): _cuerpo(
+            ok=True, data=[{"linea": "L1", "distancia": "1m", "tiempo": "No disponible"}]),
+    }]),
+    ("api.esperas_en_vivo", [[], dict(CONFIG)]),
+]
+
+
+def url_photon(texto: str) -> str:
+    query = urlencode({"q": texto, "limit": geocoder.LIMITE, "lat": geocoder.CENTRO_LAT,
+                       "lon": geocoder.CENTRO_LON, "bbox": geocoder.BBOX})
+    return f"{geocoder.PHOTON}api/?{query}"
+
+
+def url_carto(texto: str) -> str:
+    query = urlencode({"q": f"{texto}, {geocoder.MUNICIPIO}", "limit": geocoder.LIMITE})
+    return f"{geocoder.CARTOCIUDAD}candidates?{query}"
+
+
+def url_photon_inversa(lat, lon) -> str:
+    return f"{geocoder.PHOTON}reverse?{urlencode({'lat': lat, 'lon': lon, 'limit': 1})}"
+
+
+def url_carto_inversa(lat, lon) -> str:
+    return f"{geocoder.CARTOCIUDAD}reverseGeocode?{urlencode({'lat': lat, 'lon': lon})}"
+
+
+def _rasgo(props, coords=(-6.97, 38.88)):
+    rasgo = {"properties": props}
+    if coords is not None:
+        rasgo["geometry"] = {"coordinates": list(coords)}
+    return rasgo
+
+
+MENACHO = {"street": "Calle Menacho", "housenumber": "12", "district": "Centro", "city": "Badajoz",
+           "state": "Extremadura"}
+RASGOS_PHOTON = [
+    _rasgo(MENACHO),
+    _rasgo(MENACHO, (-6.9, 38.9)),
+    _rasgo({"name": "Plaza Alta", "city": "Badajoz"}, ("-6.971", " 38.881 ")),
+    _rasgo({"street": "Avenida", "housenumber": 7, "city": "Badajoz"}, (-6.96, 38.87, 5)),
+    _rasgo({"street": "", "name": "", "housenumber": ""}),
+    _rasgo({}),
+    _rasgo({"name": "Sin geometria"}, None),
+    {"properties": {"name": "Geometria nula"}, "geometry": None},
+    _rasgo({"name": "Un punto"}, (-6.9,)),
+    _rasgo({"name": "Texto"}, ("x", "y")),
+    _rasgo({"name": "Nulo"}, (None, None)),
+    _rasgo({"name": "Lista"}, ([1], [2])),
+    _rasgo({"name": "Bool"}, (True, False)),
+    _rasgo({"name": "Guion bajo"}, ("-6_9", "3_8.5")),
+    _rasgo({"name": "Cadena"}, "ab"),
+    _rasgo({"name": "Ciudad numero", "city": 5}),
+    _rasgo({"street": 5, "housenumber": "2"}),
+    _rasgo({"name": "Numero cero", "housenumber": 0, "district": None}),
+    _rasgo({"name": "  Espacios  ", "housenumber": "  "}),
+    {"geometry": {"coordinates": [-6.9, 38.9]}},
+]
+CANDIDATOS_CARTO = [
+    {"address": "CALLE MENACHO 12", "muni": "Badajoz", "lat": 38.878, "lng": -6.971},
+    {"address": "CALLE MENACHO 12", "muni": "Badajoz", "lat": 38.879, "lng": -6.972},
+    {"address": "RONDA DEL PILAR", "muni": "Badajoz", "lat": 0.0, "lng": 0.0},
+    {"address": "RONDA DEL PILAR, BADAJOZ", "muni": "Badajoz", "lat": "38.87", "lng": "-6.97"},
+    {"address": "  CALLE X  ", "muni": "  ", "lat": "38.8", "lng": "-6.9"},
+    {"address": "", "muni": "Badajoz", "lat": 38.8, "lng": -6.9},
+    {"address": "", "muni": "", "lat": 38.8, "lng": -6.9},
+    {"address": None, "muni": None, "lat": 38.8, "lng": -6.9},
+    {"address": "NAN", "muni": "Badajoz", "lat": "nan", "lng": "-6.9"},
+    {"address": "INF", "muni": "Badajoz", "lat": "inf", "lng": "-6.9"},
+    {"address": "SIN LAT", "muni": "Badajoz", "lng": "-6.9"},
+    {"address": "LAT NULA", "muni": "Badajoz", "lat": None, "lng": "-6.9"},
+    {"address": "TEXTO", "muni": "Badajoz", "lat": "abc", "lng": "-6.9"},
+    {"address": "SOLO LAT CERO", "muni": "Badajoz", "lat": 0.0, "lng": -6.9},
+    "not an object",
+    None,
+    [1, 2],
+    7,
+]
+TEXTO = "Menacho 12"
+VACIO_PHOTON = _cuerpo(features=[])
+CASOS_GEOCODER = [
+    ("geocoder.buscar", [TEXTO, {url_photon(TEXTO): _cuerpo(features=RASGOS_PHOTON)}]),
+    ("geocoder.buscar", [TEXTO, {url_photon(TEXTO): VACIO_PHOTON, url_carto(TEXTO): json.dumps(CANDIDATOS_CARTO)}]),
+    ("geocoder.buscar", [TEXTO, {url_photon(TEXTO): None, url_carto(TEXTO): json.dumps(CANDIDATOS_CARTO[:2])}]),
+    ("geocoder.buscar", [TEXTO, {url_photon(TEXTO): "<html>", url_carto(TEXTO): json.dumps(CANDIDATOS_CARTO[3:4])}]),
+    ("geocoder.buscar", [TEXTO, {url_photon(TEXTO): _cuerpo(otra=1), url_carto(TEXTO): "{}"}]),
+    ("geocoder.buscar", [TEXTO, {url_photon(TEXTO): _cuerpo(features=None), url_carto(TEXTO): None}]),
+    ("geocoder.buscar", [TEXTO, {url_photon(TEXTO): _cuerpo(features=[_rasgo({})]), url_carto(TEXTO): "nope"}]),
+    ("geocoder.buscar", [TEXTO, {url_photon(TEXTO): _cuerpo(features=[{"geometry": {"coordinates": 5}}]),
+                                 url_carto(TEXTO): json.dumps(CANDIDATOS_CARTO[:1])}]),
+    ("geocoder.buscar", [TEXTO, {url_photon(TEXTO): _cuerpo(features=[
+        {"geometry": {"coordinates": {"a": 1}}, "properties": {"name": "Uno"}}, RASGOS_PHOTON[2]])}]),
+    ("geocoder.buscar", [TEXTO, {url_photon(TEXTO): _cuerpo(features=[
+        {"geometry": {"coordinates": {"a": 1, "b": 2}}, "properties": {"name": "Dos"}}, RASGOS_PHOTON[2]]),
+        url_carto(TEXTO): json.dumps(CANDIDATOS_CARTO[:1])}]),
+    ("geocoder.buscar", ["   ", {}]),
+    ("geocoder.buscar", ["", {}]),
+    ("geocoder.buscar", ["\u3000\x1f", {}]),
+    ("geocoder.buscar", ["\ud800abc", {}]),
+] + [
+    ("geocoder.buscar", [texto, {url_photon(texto.strip()): VACIO_PHOTON, url_carto(texto.strip()): "[]"}])
+    for texto in (
+        "  C/ Menacho, 12 (bis) *~'!  ",
+        "Plaza de España ñ €",
+        "a+b&c=d?e#f%g/h",
+        "\u00a0tab\tx\u00a0",
+        "\U0001F68C bus",
+    )
+] + [
+    ("geocoder.direccion", [38.8777, -6.9737, {
+        url_photon_inversa(38.8777, -6.9737): _cuerpo(features=RASGOS_PHOTON[:1])}]),
+    ("geocoder.direccion", [38.8777, -6.9737, {
+        url_photon_inversa(38.8777, -6.9737): VACIO_PHOTON,
+        url_carto_inversa(38.8777, -6.9737): json.dumps(CANDIDATOS_CARTO[0])}]),
+    ("geocoder.direccion", [38.8777, -6.9737, {
+        url_photon_inversa(38.8777, -6.9737): _cuerpo(features=[_rasgo({})]),
+        url_carto_inversa(38.8777, -6.9737): json.dumps(CANDIDATOS_CARTO[3])}]),
+    ("geocoder.direccion", [38.8777, -6.9737, {
+        url_photon_inversa(38.8777, -6.9737): None,
+        url_carto_inversa(38.8777, -6.9737): "[]"}]),
+    ("geocoder.direccion", [38.8777, -6.9737, {
+        url_photon_inversa(38.8777, -6.9737): _cuerpo(features=None),
+        url_carto_inversa(38.8777, -6.9737): None}]),
+    ("geocoder.direccion", [38.8777, -6.9737, {
+        url_photon_inversa(38.8777, -6.9737): "nope",
+        url_carto_inversa(38.8777, -6.9737): "nope"}]),
+    ("geocoder.direccion", [0.0, 0.0, {url_photon_inversa(0.0, 0.0): VACIO_PHOTON, url_carto_inversa(0.0, 0.0): "{}"}]),
+    ("geocoder.direccion", [-0.0, 39.0, {
+        url_photon_inversa(-0.0, 39.0): VACIO_PHOTON, url_carto_inversa(-0.0, 39.0): "{}"}]),
+    ("geocoder.direccion", [38.1234567890123, -6.5, {
+        url_photon_inversa(38.1234567890123, -6.5): _cuerpo(features=RASGOS_PHOTON[2:3])}]),
+]
+
+
+class TestParidadApi(ParidadJS):
+    def test_api_y_dia(self):
+        self.comparar(CASOS_API)
+
+    def test_paradas_representativas(self):
+        self.comparar(CASOS_REPRESENTATIVAS)
+
+    def test_esperas_en_vivo(self):
+        self.comparar(CASOS_ESPERAS)
+
+
+class TestParidadGeocoder(ParidadJS):
+    def test_geocoder(self):
+        self.comparar(CASOS_GEOCODER)
+
+
+class TestMotorNode(ParidadJS):
+    """Runs the Node tests of api.js and dia.js: cache, clock, concurrency and passes."""
+
+    def test_node(self):
+        salida = subprocess.run(
+            ["node", "--test", str(BASE_DIR / "tests" / "motor.test.mjs")],
+            capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(salida.returncode, 0, salida.stdout + salida.stderr)
 
 
 if __name__ == "__main__":
