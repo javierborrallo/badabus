@@ -5,8 +5,13 @@
 // - {"__conjunto__": [value, ...]} is a Set.
 // - {"__reales__": [[line, a, b, km], ...]} is the Map of ranking.distanciasPorTramo.
 // - "__inf__" is Infinity. "__nan__" is NaN.
+// The functions of api.js, dia.js and geocoder.js get a fake network as the last argument: {url: body}.
+// A body of null is a network failure. Those calls return [result, urls asked], without the config url.
 import { readFileSync } from "node:fs";
+import * as api from "../web/motor/api.js";
+import * as dia from "../web/motor/dia.js";
 import * as frecuencias from "../web/motor/frecuencias.js";
+import * as geocoder from "../web/motor/geocoder.js";
 import * as planner from "../web/motor/planner.js";
 import * as ranking from "../web/motor/ranking.js";
 
@@ -60,7 +65,57 @@ function filtro(fn) {
     fn(filas.map((fila) => Object.fromEntries(CAMPOS.map((c, i) => [c, fila[i]])))).map((p) => CAMPOS.map((c) => p[c]));
 }
 
+// Returns a fake pedir() that answers from the map, and the list of the urls it receives.
+function respondedor(mapaUrls) {
+  const pedidas = [];
+  const pedir = async (url) => {
+    pedidas.push(url);
+    if (!Object.hasOwn(mapaUrls, url)) throw new Error(`unexpected url: ${url}`);
+    if (mapaUrls[url] === null) throw new Error("fake network failure");
+    return mapaUrls[url];
+  };
+  return { pedir, pedidas };
+}
+
+// Runs fn(...args, {pedir}) on the fake network given as the last argument.
+function conRed(fn) {
+  return async (...args) => {
+    api.limpiarConfig();
+    api.limpiarCacheEsperas();
+    const { pedir, pedidas } = respondedor(args.at(-1));
+    const resultado = await fn(...args.slice(0, -1), { pedir });
+    return [resultado, pedidas.filter((url) => url !== api.URL_CONFIG)];
+  };
+}
+
+// Returns null instead of an exception, as the Python wrapper does.
+function sinExcepcion(fn) {
+  return async (...args) => {
+    try {
+      return await fn(...args);
+    } catch {
+      return null;
+    }
+  };
+}
+
+// Returns the waits sorted by stop and the urls sorted, as the Python wrapper does.
+async function esperasEnVivo(paradas, mapaUrls) {
+  const [esperas, pedidas] = await conRed((ps, opciones) => api.esperasEnVivo(new Set(ps), opciones))(paradas, mapaUrls);
+  api.limpiarCacheEsperas();
+  const ordenadas = new Map([...esperas].sort(([a], [b]) => planner.compararTexto(a, b)));
+  return [ordenadas, pedidas.sort(planner.compararTexto)];
+}
+
 const FUNCIONES = {
+  "api.tiempos": conRed(sinExcepcion(api.fetchTiempos)),
+  "api.fetch_dia": conRed(sinExcepcion(api.fetchDia)),
+  "api.metros_de": (valores) => valores.map(api.metrosDe),
+  "api.paradas_representativas": api.paradasRepresentativas,
+  "api.esperas_en_vivo": esperasEnVivo,
+  "dia.tipo_dia_local": (texto) => dia.tipoDiaLocal(new Date(`${texto}T12:00:00`)),
+  "geocoder.buscar": conRed(geocoder.buscar),
+  "geocoder.direccion": conRed(geocoder.direccion),
   planificar: planner.planificar,
   planificar_muchos: planner.planificarMuchos,
   tramo_en_secuencia: planner.tramoEnSecuencia,
@@ -99,5 +154,6 @@ const FUNCIONES = {
 };
 
 const llamadas = JSON.parse(readFileSync(0, "utf8"), revivir);
-const resultados = llamadas.map(({ fn, args }) => FUNCIONES[fn](...args));
+const resultados = [];
+for (const { fn, args } of llamadas) resultados.push(await FUNCIONES[fn](...args));
 process.stdout.write(JSON.stringify(resultados, codificar));
