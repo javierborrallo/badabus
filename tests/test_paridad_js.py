@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import math
 import os
@@ -7,9 +9,10 @@ import subprocess
 import tempfile
 import unittest
 import zlib
-from datetime import date
+from datetime import date, datetime
 from itertools import product
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import urlencode
 
@@ -1039,6 +1042,129 @@ CASOS_GEOCODER = [
 ]
 
 
+def _planificar_ruta(params, ficheros, tipo, hora, mapa_urls):
+    """Runs the /api/plan handler on the given files, with a fake network and a fixed clock.
+
+    Returns [HTTP status, body or None, urls asked sorted].
+    """
+    fetcher, pedidas = _respondedor(mapa_urls)
+    original = api.fetch_json
+    ahora = datetime.fromisoformat(hora)
+    salida = {}
+
+    def leer(nombre):
+        if ficheros.get(nombre) is None:
+            raise OSError(f"no {nombre}")
+        return ficheros[nombre]
+
+    def tipo_dia_actual():
+        if tipo is None:
+            raise OSError("fake day type failure")
+        return tipo, ""
+
+    manejador = server.Handler.__new__(server.Handler)
+    manejador.path = "/api/plan?" + urlencode(params)
+    manejador.send_bytes = lambda estado, cuerpo, _tipo: salida.update(estado=estado, cuerpo=json.loads(cuerpo))
+    manejador.fail = lambda estado, _mensaje: salida.update(estado=estado, cuerpo=None)
+    server.limpiar_cache_esperas()
+    with (
+        mock.patch.object(api, "fetch_json", lambda action, **p: original(action, fetcher=fetcher, **p)),
+        mock.patch.object(ranking, "cargar_paradas",
+                          lambda: {p["id"]: (p["lat"], p["lon"]) for p in leer("paradas")}),
+        mock.patch.object(planner, "cargar_datos", lambda: (leer("red"), leer("dias"))),
+        mock.patch.object(ranking, "cargar_shapes", lambda: ficheros.get("shapes") or {}),
+        mock.patch.object(frecuencias, "cargar", lambda: (ficheros.get("frecuencias") or {}).get("lineas", {})),
+        mock.patch.object(dia, "tipo_dia_actual", tipo_dia_actual),
+        mock.patch.object(dia, "tipo_dia_local", lambda: dia.TIPOS_SEMANA[ahora.weekday()]),
+        mock.patch.object(server, "datetime", SimpleNamespace(datetime=SimpleNamespace(now=lambda: ahora))),
+        mock.patch.object(server, "_TRAMOS_REALES", None),
+        mock.patch.object(server, "_VECINAS", None),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        try:
+            manejador.handle_plan()
+        finally:
+            server.limpiar_cache_esperas()
+    return [salida["estado"], salida["cuerpo"], sorted(pedidas)]
+
+
+ENVOLTORIOS["plan.planificar_ruta"] = _planificar_ruta
+
+FICHEROS_PLAN = {
+    "paradas": [{"id": p, "nombre": f"Parada {p}", "lat": lat, "lon": lon} for p, (lat, lon) in PARADAS_R.items()],
+    "red": RED_R,
+    "dias": {"LV": list(RED_R), "SAB": ["1", "2", "4", "B"], "DOM": ["1", "2", "6", "R"]},
+    "shapes": SHAPES_R,
+    "frecuencias": {"lineas": HORARIOS_R},
+}
+# Live arrivals per stop. A stop out of this map fails on the network.
+LLEGADAS_PLAN = {
+    "30": [("LÍNEA 1", "3 Minutos."), ("LÍNEA L", "Próximo.")],
+    "4": [("LÍNEA 1", "6 Minutos."), ("LÍNEA R", "2 Minutos."), ("LÍNEA C1", "12 Minutos.")],
+    "115": [("LÍNEA 2", "4 Minutos."), ("LÍNEA M3", "1 Minutos.")],
+    "2": [("LÍNEA 6", "1 Minutos."), ("LÍNEA 1", "Próximo."), ("LÍNEA 7", "9 Minutos.")],
+    "9": [("LÍNEA B", "12 Minutos."), ("LÍNEA 2", "3 Minutos.")],
+    "10": [("LÍNEA N", "3 Minutos.")],
+    "12": [("LÍNEA B", "Próximo."), ("LÍNEA 6", "8 Minutos.")],
+    "60": [("LÍNEA R", "5 Minutos.")],
+    "77": [("LÍNEA 4", "4 Minutos."), ("LÍNEA E0", "20 Minutos.")],
+}
+
+
+def _red_plan(fallan=()):
+    """The fake network of the plan cases: the config and the arrivals of every stop."""
+    urls = dict(CONFIG)
+    for parada in list(PARADAS_R) + ["99"]:
+        filas = LLEGADAS_PLAN.get(parada)
+        cuerpo = None if filas is None or parada in fallan else _cuerpo(
+            ok=True, data=[{"linea": lin, "distancia": "500m", "tiempo": t} for lin, t in filas])
+        urls[url_api(action="tiempos", parada=parada)] = cuerpo
+    return urls
+
+
+def _caso_plan(params, tipo="LV", hora="2026-12-02T08:00", ficheros=None, red=None):
+    return ("plan.planificar_ruta", [params, FICHEROS_PLAN if ficheros is None else ficheros, tipo, hora,
+                                     _red_plan() if red is None else red])
+
+
+CERCA_30 = {"origen_lat": "38.8701", "origen_lon": "-6.9801"}
+CERCA_11 = {"destino_lat": "38.8742", "destino_lon": "-6.9724"}
+CASOS_PLAN = [
+    _caso_plan({"origen": "30", "destino": "5"}),
+    _caso_plan({"origen": "30", "destino": "11"}),
+    _caso_plan({"origen": "4", "destino": "11"}, hora="2026-12-02T08:55"),
+    _caso_plan({**CERCA_30, **CERCA_11}),
+    _caso_plan({**CERCA_30, "destino": "6"}, hora="2026-12-02T23:50"),
+    _caso_plan({"origen": "115", "destino": "11"}, tipo="SAB", hora="2026-12-05T13:30"),
+    _caso_plan({"origen": "30", "destino": "5"}, tipo="DOM", hora="2026-12-06T10:00"),
+    _caso_plan({"origen": "30", "destino": "5"}, tipo=None, hora="2026-12-06T10:00"),
+    _caso_plan({"origen": "30", "destino": "5"}, tipo="FESTIVO"),
+    _caso_plan({"origen": "30", "destino": "5"}, ficheros={**FICHEROS_PLAN, "dias": {**FICHEROS_PLAN["dias"], "LV": []}}),
+    _caso_plan({"origen": "30", "destino": "5"}, hora="2026-12-02T22:58"),
+    _caso_plan({"origen": "30", "destino": "5"}, red=_red_plan(fallan=LLEGADAS_PLAN)),
+    _caso_plan({"origen": "40", "destino": "11"}, red=_red_plan(fallan=("4",))),
+    _caso_plan({"origen": "30", "destino": "5"}, ficheros={**FICHEROS_PLAN, "shapes": None, "frecuencias": None}),
+    _caso_plan({"origen": "30", "destino": "5"}, ficheros={**FICHEROS_PLAN, "shapes": {"1": {"1": 5}}}),
+    _caso_plan({"origen": "99", "destino": "5"}),
+    _caso_plan({"origen": "4", "destino": "4"}),
+    _caso_plan({"origen": "4", "destino": "8"}),
+    _caso_plan({"origen": "99", "destino": "99"}),
+    _caso_plan({**CERCA_30, "destino_lat": "38.8705", "destino_lon": "-6.9795"}),
+    _caso_plan({**CERCA_30, "destino_lat": "38.8716", "destino_lon": "-6.9801"}),
+    _caso_plan({"origen_lat": "40.0", "origen_lon": "-3.0", "destino": "5"}),
+    _caso_plan({"origen": "30", "destino": "5"}, ficheros={**FICHEROS_PLAN, "paradas": None}),
+    _caso_plan({**CERCA_30, "destino": "5"}, ficheros={**FICHEROS_PLAN, "paradas": None}),
+    _caso_plan({"origen": "30", "destino": "5"}, ficheros={**FICHEROS_PLAN, "red": None}),
+    _caso_plan({"origen": "30", "destino": "5"}, ficheros={**FICHEROS_PLAN, "dias": None}),
+    _caso_plan({"origen": "abc", "destino": "5"}),
+    _caso_plan({"origen": "\u0663\u0660", "destino": "5"}),
+    _caso_plan({"origen_lat": "abc", "origen_lon": "-6.97", "destino": "5"}),
+    _caso_plan({"origen_lat": "38.87", "destino": "5"}),
+    _caso_plan({"origen": "30"}),
+    _caso_plan({"origen_lat": " 38.8701 ", "origen_lon": "-6.980_1", "destino": "5"}),
+]
+
+
 class TestParidadApi(ParidadJS):
     def test_api_y_dia(self):
         self.comparar(CASOS_API)
@@ -1050,17 +1176,33 @@ class TestParidadApi(ParidadJS):
         self.comparar(CASOS_ESPERAS)
 
 
+class TestParidadPlan(ParidadJS):
+    def test_planificar_ruta(self):
+        self.comparar(CASOS_PLAN)
+
+    def test_los_casos_cubren_cada_salida(self):
+        resultados = [ejecutar_py(fn, args) for fn, args in CASOS_PLAN]
+        estados = {estado for estado, _, _ in resultados}
+        cuerpos = [cuerpo for _, cuerpo, _ in resultados if cuerpo]
+        avisos = {c.get("aviso") for c in cuerpos}
+        self.assertEqual(estados, {200, 400, 502})
+        self.assertEqual(avisos, {None, "ya_estas_ahi", "fuera de la red", "sin datos de paradas"})
+        self.assertTrue(any(r["total_min"] is None for c in cuerpos for r in c["rutas"]))
+        self.assertTrue(any(r["total_min"] is not None for c in cuerpos for r in c["rutas"]))
+        self.assertTrue(any(len(urls) > server.MAX_INICIALES_EN_VIVO for _, _, urls in resultados))
+
+
 class TestParidadGeocoder(ParidadJS):
     def test_geocoder(self):
         self.comparar(CASOS_GEOCODER)
 
 
 class TestMotorNode(ParidadJS):
-    """Runs the Node tests of api.js and dia.js: cache, clock, concurrency and passes."""
+    """Runs the Node tests of api.js, dia.js and worker.js: cache, clock, concurrency, passes and messages."""
 
     def test_node(self):
         salida = subprocess.run(
-            ["node", "--test", str(BASE_DIR / "tests" / "motor.test.mjs")],
+            ["node", "--test", str(BASE_DIR / "tests" / "motor.test.mjs"), str(BASE_DIR / "tests" / "worker.test.mjs")],
             capture_output=True, text=True, timeout=120,
         )
         self.assertEqual(salida.returncode, 0, salida.stdout + salida.stderr)

@@ -5,6 +5,8 @@
 // - {"__conjunto__": [value, ...]} is a Set.
 // - {"__reales__": [[line, a, b, km], ...]} is the Map of ranking.distanciasPorTramo.
 // - "__inf__" is Infinity. "__nan__" is NaN.
+// plan.planificar_ruta gets the data files, the day type (null: the calendar), the local time and a fake network.
+// It returns [HTTP status, body or null, urls asked sorted].
 // The functions of api.js, dia.js and geocoder.js get a fake network as the last argument: {url: body}.
 // A body of null is a network failure. Those calls return [result, urls asked], without the config url.
 import { readFileSync } from "node:fs";
@@ -12,6 +14,7 @@ import * as api from "../web/motor/api.js";
 import * as dia from "../web/motor/dia.js";
 import * as frecuencias from "../web/motor/frecuencias.js";
 import * as geocoder from "../web/motor/geocoder.js";
+import * as plan from "../web/motor/plan.js";
 import * as planner from "../web/motor/planner.js";
 import * as ranking from "../web/motor/ranking.js";
 
@@ -107,7 +110,25 @@ async function esperasEnVivo(paradas, mapaUrls) {
   return [ordenadas, pedidas.sort(planner.compararTexto)];
 }
 
+// Runs planificarRuta on the given files, as the /api/plan handler of badabus/server.py.
+async function planificarRuta(params, ficheros, tipo, hora, mapaUrls) {
+  api.limpiarCacheEsperas();
+  const ahora = new Date(hora);
+  const tipoDia = async () => ({ tipo_dia: tipo ?? dia.tipoDiaLocal(ahora), etiqueta: "" });
+  const [salida, pedidas] = await conRed(async (opciones) => {
+    try {
+      return [200, await plan.planificarRuta(params, plan.prepararDatos(ficheros), { ...opciones, ahora, tipoDia })];
+    } catch (error) {
+      if (!(error instanceof plan.ErrorPlan)) throw error;
+      return [error.estado, null];
+    }
+  })(mapaUrls);
+  api.limpiarCacheEsperas();
+  return [...salida, pedidas.sort(planner.compararTexto)];
+}
+
 const FUNCIONES = {
+  "plan.planificar_ruta": planificarRuta,
   "api.tiempos": conRed(sinExcepcion(api.fetchTiempos)),
   "api.fetch_dia": conRed(sinExcepcion(api.fetchDia)),
   "api.metros_de": (valores) => valores.map(api.metrosDe),
