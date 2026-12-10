@@ -1139,7 +1139,10 @@ CASOS_PLAN = [
     _caso_plan({"origen": "30", "destino": "5"}, tipo="DOM", hora="2026-12-06T10:00"),
     _caso_plan({"origen": "30", "destino": "5"}, tipo=None, hora="2026-12-06T10:00"),
     _caso_plan({"origen": "30", "destino": "5"}, tipo="FESTIVO"),
-    _caso_plan({"origen": "30", "destino": "5"}, ficheros={**FICHEROS_PLAN, "dias": {**FICHEROS_PLAN["dias"], "LV": []}}),
+    _caso_plan(
+        {"origen": "30", "destino": "5"},
+        ficheros={**FICHEROS_PLAN, "dias": {**FICHEROS_PLAN["dias"], "LV": []}},
+    ),
     _caso_plan({"origen": "30", "destino": "5"}, hora="2026-12-02T22:58"),
     _caso_plan({"origen": "30", "destino": "5"}, red=_red_plan(fallan=LLEGADAS_PLAN)),
     _caso_plan({"origen": "40", "destino": "11"}, red=_red_plan(fallan=("4",))),
