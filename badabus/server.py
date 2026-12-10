@@ -54,6 +54,7 @@ WEB_FILES = {
     "motor/api.js",
     "motor/dia.js",
     "motor/geocoder.js",
+    "motor/plan.js",
     "motor/worker.js",
 }
 CONTENT_TYPES = {

@@ -1,5 +1,5 @@
-const CACHE_APP = "badabus-app-v8";
-const CACHE_RED = "badabus-red-v2";
+const CACHE_APP = "badabus-app-v9";
+const CACHE_RED = "badabus-red-v3";
 
 const SHELL = [
   "/",
@@ -13,6 +13,14 @@ const SHELL = [
   "/icon.svg",
   "/icon-192.png",
   "/icon-512.png",
+  "/motor/planner.js",
+  "/motor/frecuencias.js",
+  "/motor/ranking.js",
+  "/motor/api.js",
+  "/motor/dia.js",
+  "/motor/geocoder.js",
+  "/motor/plan.js",
+  "/motor/worker.js",
 ];
 
 const DATOS_RED = [
@@ -21,13 +29,16 @@ const DATOS_RED = [
   "/data/red.json",
   "/data/shapes.json",
   "/data/dias.json",
+  "/data/config.json",
 ];
+const DATOS_OPCIONALES = ["/data/frecuencias.json"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
     Promise.all([
       caches.open(CACHE_APP).then((c) => c.addAll(SHELL)),
       caches.open(CACHE_RED).then((c) => c.addAll(DATOS_RED)).catch(() => {}),
+      caches.open(CACHE_RED).then((c) => c.addAll(DATOS_OPCIONALES)).catch(() => {}),
     ]).then(() => self.skipWaiting())
   );
 });

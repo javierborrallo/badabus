@@ -18,6 +18,9 @@ import {
   eliminarRutaFavorita,
 } from "./storage.js";
 import { crearMapa, distanciaKm, indicesDeTramo } from "./mapa.js";
+import { fetchTiempos } from "./motor/api.js";
+import { tipoDiaActual } from "./motor/dia.js";
+import { buscar } from "./motor/geocoder.js";
 import {
   el,
   icono,
@@ -216,7 +219,7 @@ async function cargarRed() {
 async function cargarConfigYDia() {
   const [cfg, diaRes] = await Promise.all([
     fetch("/api/config").then((r) => (r.ok ? r.json() : {})).catch(() => ({})),
-    fetch("/api/dia").then((r) => (r.ok ? r.json() : null)).catch(() => null),
+    tipoDiaActual().catch(() => null),
   ]);
 
   if (cfg?.carto_key) {
@@ -243,9 +246,8 @@ async function cargarTiemposParada(id, { silencioso = false } = {}) {
     if (estado.tab === "mapa" && estado.mapaParadaId === pid) actualizarHojaMapa();
   }
   try {
-    const resp = await fetch(`/api/parada/${encodeURIComponent(pid)}`);
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const data = await resp.json();
+    const data = await fetchTiempos(pid);
+    enviarAlMotor({ tipo: "tiempos", parada: pid, tiempos: data });
     estado.tiemposCache[pid] = Array.isArray(data) ? data : [];
     estado.tiemposError.delete(pid);
   } catch {
@@ -617,9 +619,7 @@ function dispararAutocomplete(campo, texto) {
   const seq = ++estado.acSeq[campo];
   estado.acTimers[campo] = setTimeout(async () => {
     try {
-      const resp = await fetch(`/api/buscar?q=${encodeURIComponent(texto.trim())}`);
-      if (!resp.ok || seq !== estado.acSeq[campo]) return;
-      const calles = await resp.json();
+      const calles = await buscar(texto.trim());
       if (seq !== estado.acSeq[campo]) return;
       const inp = document.getElementById(campo === "origen" ? "inp-origen" : "inp-destino");
       if (document.activeElement === inp) {
@@ -720,16 +720,13 @@ async function resolverExtremoSiTexto(campo) {
   }
 
   try {
-    const resp = await fetch(`/api/buscar?q=${encodeURIComponent(txt)}`);
-    if (resp.ok) {
-      const sitios = await resp.json();
-      if (Array.isArray(sitios) && sitios[0]) {
-        const s = sitios[0];
-        const corto = String(s.nombre || "").split(",").slice(0, 2).join(", ").trim() || s.nombre;
-        estado[campo] = { tipo: "coord", lat: s.lat, lon: s.lon, nombre: corto };
-        estado[`${campo}Texto`] = corto;
-        return estado[campo];
-      }
+    const sitios = await buscar(txt);
+    if (Array.isArray(sitios) && sitios[0]) {
+      const s = sitios[0];
+      const corto = String(s.nombre || "").split(",").slice(0, 2).join(", ").trim() || s.nombre;
+      estado[campo] = { tipo: "coord", lat: s.lat, lon: s.lon, nombre: corto };
+      estado[`${campo}Texto`] = corto;
+      return estado[campo];
     }
   } catch {
     /* ignore */
@@ -740,6 +737,57 @@ async function resolverExtremoSiTexto(campo) {
 /* =========================================================================
    ROUTE PLANNING (INLINE ON INICIO)
    ========================================================================= */
+// The route planner runs in a module worker. Each plan request has an id.
+// The reply of a request resolves only the promise with that id.
+const motor = { worker: null, siguienteId: 0, pendientes: new Map() };
+
+// Rejects every pending plan request and drops the worker, so the next request starts a new one.
+function fallarMotor(error) {
+  for (const { reject } of motor.pendientes.values()) reject(error);
+  motor.pendientes.clear();
+  motor.worker?.terminate();
+  motor.worker = null;
+}
+
+// Returns the planner worker. Starts it on the first call.
+function workerMotor() {
+  if (motor.worker) return motor.worker;
+  const worker = new Worker("/motor/worker.js", { type: "module" });
+  worker.addEventListener("message", ({ data }) => {
+    const pendiente = motor.pendientes.get(data?.id);
+    if (!pendiente) return;
+    motor.pendientes.delete(data.id);
+    if (data.error) pendiente.reject(new Error(data.error));
+    else pendiente.resolve(data.respuesta);
+  });
+  worker.addEventListener("error", () => fallarMotor(new Error("the planner worker failed")));
+  motor.worker = worker;
+  return worker;
+}
+
+// Posts one message to the planner worker. Does nothing when the worker cannot start.
+function enviarAlMotor(mensaje) {
+  try {
+    workerMotor().postMessage(mensaje);
+  } catch {
+    /* ignore */
+  }
+}
+
+// Asks the planner worker for a plan. Returns a Promise of {rutas, aviso?, a_pie?}, as /api/plan returned.
+function pedirPlan(params) {
+  return new Promise((resolve, reject) => {
+    const id = ++motor.siguienteId;
+    motor.pendientes.set(id, { resolve, reject });
+    try {
+      workerMotor().postMessage({ tipo: "plan", id, params });
+    } catch (error) {
+      motor.pendientes.delete(id);
+      reject(error);
+    }
+  });
+}
+
 async function ejecutarPlanificacion() {
   cerrarMenusAutocomplete();
   const seq = ++estado.planSeq;
@@ -796,22 +844,20 @@ async function ejecutarPlanificacion() {
   estado.plan = null;
   renderizar();
 
-  const qs = new URLSearchParams();
-  if (orig.tipo === "parada" && orig.id) qs.set("origen", orig.id);
+  const params = {};
+  if (orig.tipo === "parada" && orig.id) params.origen = String(orig.id);
   else {
-    qs.set("origen_lat", String(orig.lat));
-    qs.set("origen_lon", String(orig.lon));
+    params.origen_lat = String(orig.lat);
+    params.origen_lon = String(orig.lon);
   }
-  if (dest.tipo === "parada" && dest.id) qs.set("destino", dest.id);
+  if (dest.tipo === "parada" && dest.id) params.destino = String(dest.id);
   else {
-    qs.set("destino_lat", String(dest.lat));
-    qs.set("destino_lon", String(dest.lon));
+    params.destino_lat = String(dest.lat);
+    params.destino_lon = String(dest.lon);
   }
 
   try {
-    const resp = await fetch(`/api/plan?${qs.toString()}`);
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const data = await resp.json();
+    const data = await pedirPlan(params);
     if (seq !== estado.planSeq) return;
     estado.plan = data;
     estado.errorPlan = null;
@@ -1755,6 +1801,11 @@ async function iniciar() {
 
   renderizar();
   refrescarVisibles();
+  try {
+    workerMotor();
+  } catch {
+    /* ignore */
+  }
 
   if (navigator.permissions?.query) {
     navigator.permissions
